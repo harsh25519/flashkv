@@ -6,14 +6,17 @@ import com.sidhvik.flashkv.compaction.MergedIterator;
 import com.sidhvik.flashkv.core.Entry;
 import com.sidhvik.flashkv.core.KVStore;
 import com.sidhvik.flashkv.core.SearchResult;
+import com.sidhvik.flashkv.core.WriteBatch;
 import com.sidhvik.flashkv.memtable.SkipListMemtable;
 import com.sidhvik.flashkv.sstable.SSTableReader;
 import com.sidhvik.flashkv.sstable.SSTableWriter;
 import com.sidhvik.flashkv.wal.WriteAheadLog;
 
+import javax.naming.SizeLimitExceededException;
 import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -65,6 +68,8 @@ public final class LSMEngine implements KVStore {
     private static final String SSTABLE_SUFFIX = ".db";
     private static final String WAL_FILE = "wal.log";
     private static final String LOCK_FILE = "LOCK";
+
+    private static final long WRITE_BATCH_SIZE_LIMIT = 64L*1024*1024;
 
     private final Path dir;
     private final Config config;
@@ -201,6 +206,31 @@ public final class LSMEngine implements KVStore {
             }
         }
         return results;
+    }
+
+    @Override
+    public synchronized void write(WriteBatch batch) throws IOException, SizeLimitExceededException {
+        requireOpen();
+        if(batch.isEmpty()){
+            return;
+        }
+
+        long size = 2L * Integer.BYTES; // contains the marker and operation count size
+
+        List<Entry> operations = batch.operations();
+        for(Entry entry : operations){
+            requireValidKey(entry.key(), "key");
+            String key = entry.key();
+            byte[] val = entry.value();
+            size += 2L * Integer.BYTES + key.getBytes(StandardCharsets.UTF_8).length + (val == null ? 0 : val.length);
+            if(size > WRITE_BATCH_SIZE_LIMIT) {
+                throw new SizeLimitExceededException("WriteBatch exceeds the limit of 64 MiB");
+            }
+        }
+
+        wal.appendBatch(operations);
+
+
     }
 
     /** Force the memtable to disk regardless of size. */

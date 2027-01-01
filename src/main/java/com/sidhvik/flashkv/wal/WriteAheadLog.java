@@ -1,20 +1,14 @@
 package com.sidhvik.flashkv.wal;
 
-import java.io.BufferedInputStream;
-import java.io.BufferedOutputStream;
-import java.io.ByteArrayOutputStream;
-import java.io.Closeable;
-import java.io.DataInputStream;
-import java.io.DataOutputStream;
-import java.io.EOFException;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
-import java.io.IOException;
+import com.sidhvik.flashkv.core.Entry;
+
+import java.io.*;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.List;
 import java.util.function.BiConsumer;
 import java.util.zip.CRC32;
 
@@ -33,6 +27,7 @@ import java.util.zip.CRC32;
 public final class WriteAheadLog implements Closeable {
 
     private static final int MAX_SANE_RECORD_BYTES = 64 * 1024 * 1024;
+    private static final int BATCH_MARKER = -1;
 
     private final Path path;
     private DataOutputStream out;
@@ -61,6 +56,43 @@ public final class WriteAheadLog implements Closeable {
         } else {
             payload.writeInt(value.length);
             payload.write(value);
+        }
+        walWriter(payloadBuffer);
+    }
+
+    /** Append a batch of mutations. A null value records a tombstone. */
+    public void appendBatch(List<Entry> operations) throws IOException {
+
+        int batchSize = operations.size();
+
+        ByteArrayOutputStream payloadBuffer = new ByteArrayOutputStream();
+        DataOutputStream payload = new DataOutputStream(payloadBuffer);
+
+        payload.writeInt(BATCH_MARKER);
+        payload.writeInt(batchSize);
+
+        for (Entry op : operations) {
+            byte[] keyBytes = op.key().getBytes(StandardCharsets.UTF_8);
+
+            payload.writeInt(keyBytes.length);
+            payload.write(keyBytes);
+            if (op.value() == null) {
+                payload.writeInt(-1);
+            } else {
+                payload.writeInt(op.value().length);
+                payload.write(op.value());
+            }
+        }
+        walWriter(payloadBuffer);
+    }
+
+    /**
+     * Helper method to write contents to wal files.
+     */
+    private void walWriter(ByteArrayOutputStream payloadBuffer) throws IOException {
+        if (payloadBuffer.size() > MAX_SANE_RECORD_BYTES) {
+            throw new IllegalArgumentException("WAL payload exceeds the limit of "
+                    + MAX_SANE_RECORD_BYTES + " bytes");
         }
         byte[] bytes = payloadBuffer.toByteArray();
 

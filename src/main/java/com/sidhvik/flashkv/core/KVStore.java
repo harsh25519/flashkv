@@ -1,5 +1,6 @@
 package com.sidhvik.flashkv.core;
 
+import javax.naming.SizeLimitExceededException;
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.List;
@@ -44,4 +45,17 @@ public interface KVStore extends Closeable {
      *                                  or contains an unpaired surrogate
      */
     List<Entry> scan(String from, String to) throws IOException;
+
+    /**
+     * Applies the puts and deletes in {@code batch} as one atomic operation.
+     * Operations run in insertion order, so later operations on the same key
+     * take precedence. An empty batch has no effect.
+     *
+     * @param batch the ordered operations to apply
+     * @throws IllegalArgumentException if {@code batch} is null, contains an
+     *                                  invalid-Unicode key, or exceeds the WAL
+     *                                  payload size limit
+     * @throws IOException if the batch cannot be written to the WAL or applied
+     */
+    void write(WriteBatch batch) throws IOException, SizeLimitExceededException;
 }
