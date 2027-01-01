@@ -18,7 +18,7 @@ import java.util.stream.Stream;
  *   1. writes      — N puts with ~100-byte values (exercises WAL, memtable,
  *                    flushes and compactions)
  *   2. random hits — N gets of existing keys (cache + bloom + sparse index)
- *   3. misses      — N/10 gets of absent keys (bloom filter fast path)
+ *   3. misses      — N/10 gets of absent keys, at least 1 (bloom filter fast path)
  */
 public final class Benchmark {
 
@@ -26,7 +26,21 @@ public final class Benchmark {
     private static final long SEED = 42;
 
     public static void main(String[] args) throws Exception {
-        int numOps = args.length > 0 ? Integer.parseInt(args[0]) : 100_000;
+        int numOps;
+        try {
+            if (args.length > 1) {
+                throw new IllegalArgumentException();
+            }
+            numOps = args.length == 0 ? 100_000 : Integer.parseInt(args[0]);
+            if (numOps <= 0) {
+                throw new IllegalArgumentException();
+            }
+        } catch (IllegalArgumentException e) {
+            System.err.println("Usage: java ... Benchmark [positive-number]");
+            System.exit(1);
+            return;
+        }
+
         Path dir = Files.createTempDirectory("flashkv-bench");
 
         try (LSMEngine engine = LSMEngine.open(dir)) {
@@ -60,7 +74,7 @@ public final class Benchmark {
             long readElapsed = System.nanoTime() - readStart;
 
             // Phase 3: reads of absent keys (bloom filter shows off here).
-            int missOps = numOps / 10;
+            int missOps = Math.max(1, numOps / 10);
             long missStart = System.nanoTime();
             for (int i = 0; i < missOps; i++) {
                 if (engine.get("absent:" + i) != null) {
