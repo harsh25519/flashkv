@@ -20,6 +20,7 @@ public final class TestRunner {
         tests.put("SSTableTest", SSTableTest::run);
         tests.put("EngineTest", EngineTest::run);
         tests.put("FlashKVTest", FlashKVTest::run);
+        tests.put("WriteBatchTest", WriteBatchTest::run);
 
         int failures = 0;
         for (Map.Entry<String, TestCase> test : tests.entrySet()) {
