@@ -8,6 +8,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.function.BiConsumer;
 import java.util.zip.CRC32;
@@ -152,15 +153,42 @@ public final class WriteAheadLog implements Closeable {
                 }
 
                 DataInputStream record = new DataInputStream(new java.io.ByteArrayInputStream(payload));
-                byte[] keyBytes = new byte[record.readInt()];
-                record.readFully(keyBytes);
-                int valueLength = record.readInt();
-                byte[] value = null;
-                if (valueLength >= 0) {
-                    value = new byte[valueLength];
-                    record.readFully(value);
+                try {
+                    int keyLen = record.readInt();
+                    String key = null;
+                    byte[] value = null;
+
+                    if (keyLen == BATCH_MARKER) {
+                        replayBatch(consumer, record);
+                    } else if (keyLen >= 0) {
+                        byte[] keyBytes = new byte[keyLen];
+                        record.readFully(keyBytes);
+
+                        key = new String(keyBytes, StandardCharsets.UTF_8);
+
+                        int valueLength = record.readInt();
+
+                        if (valueLength >= 0) {
+                            value = new byte[valueLength];
+                            record.readFully(value);
+                        } else if (valueLength != -1) {
+                            throw new IOException("Malformed record in WAL: negative value length " + valueLength);
+                        }
+                    } else {
+                        throw new IOException("Malformed record in WAL: negative key length " + keyLen);
+                    }
+
+                    if (record.available() != 0) {
+                        throw new IOException("Malformed WAL record: trailing bytes");
+                    }
+
+                    if (keyLen != BATCH_MARKER) {
+                        consumer.accept(key, value);
+                    }
+
+                } catch (IOException malformedRecord) {
+                    break;
                 }
-                consumer.accept(new String(keyBytes, StandardCharsets.UTF_8), value);
                 replayed++;
                 // Buffered reads can run ahead. Count only the length, CRC and payload we accepted.
                 validBytes += 2L * Integer.BYTES + length;
@@ -173,6 +201,43 @@ public final class WriteAheadLog implements Closeable {
         }
         return replayed;
     }
+
+    private static void replayBatch(BiConsumer<String, byte[]> consumer, DataInputStream record) throws IOException {
+        List<Entry> operations = new ArrayList<>();
+        int operationLength = record.readInt();
+        if (operationLength < 0) {
+            throw new IOException("Malformed batch in WAL: negative operation length " + operationLength);
+        }
+
+        for(int i = 0; i < operationLength; i++) {
+            int keyLength = record.readInt();
+            if(keyLength < 0) {
+                throw new IOException("Malformed record in WAL: negative key length " + keyLength);
+            }
+            byte[] keyBytes = new byte[keyLength];
+            record.readFully(keyBytes);
+            int valueLength = record.readInt();
+            byte[] value;
+            if(valueLength >= 0) {
+                value = new byte[valueLength];
+                record.readFully(value);
+            }else if (valueLength == -1) {
+                value = null;
+            } else {
+                throw new IOException("Malformed record in WAL: negative value length " + valueLength);
+            }
+            operations.add(new Entry(new String(keyBytes, StandardCharsets.UTF_8), value));
+        }
+
+        if (record.available() != 0) {
+            throw new IOException("Malformed WAL batch: trailing bytes");
+        }
+
+        for(Entry entry : operations) {
+            consumer.accept(entry.key(), entry.value());
+        }
+    }
+
 
     /**
      * Discard the log and start a fresh one. Called after the memtable it

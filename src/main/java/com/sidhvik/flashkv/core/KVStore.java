@@ -1,6 +1,5 @@
 package com.sidhvik.flashkv.core;
 
-import javax.naming.SizeLimitExceededException;
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.List;
@@ -57,5 +56,5 @@ public interface KVStore extends Closeable {
      *                                  payload size limit
      * @throws IOException if the batch cannot be written to the WAL or applied
      */
-    void write(WriteBatch batch) throws IOException, SizeLimitExceededException;
+    void write(WriteBatch batch) throws IOException;
 }

@@ -12,7 +12,6 @@ import com.sidhvik.flashkv.sstable.SSTableReader;
 import com.sidhvik.flashkv.sstable.SSTableWriter;
 import com.sidhvik.flashkv.wal.WriteAheadLog;
 
-import javax.naming.SizeLimitExceededException;
 import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
@@ -209,7 +208,7 @@ public final class LSMEngine implements KVStore {
     }
 
     @Override
-    public synchronized void write(WriteBatch batch) throws IOException, SizeLimitExceededException {
+    public synchronized void write(WriteBatch batch) throws IOException {
         requireOpen();
         if(batch.isEmpty()){
             return;
@@ -224,13 +223,24 @@ public final class LSMEngine implements KVStore {
             byte[] val = entry.value();
             size += 2L * Integer.BYTES + key.getBytes(StandardCharsets.UTF_8).length + (val == null ? 0 : val.length);
             if(size > WRITE_BATCH_SIZE_LIMIT) {
-                throw new SizeLimitExceededException("WriteBatch exceeds the limit of 64 MiB");
+                throw new IOException("WriteBatch exceeds the limit of 64 MiB");
             }
         }
 
         wal.appendBatch(operations);
 
-
+        byte[] storedValue;
+        for(Entry entry : operations) {
+            storedValue = copyValue(entry.value());
+            if (storedValue == null) {
+                memtable.put(entry.key(), null);
+                cache.remove(entry.key());
+            } else {
+                memtable.put(entry.key(), storedValue);
+                cache.put(entry.key(), storedValue);
+            }
+        }
+        maybeFlush();
     }
 
     /** Force the memtable to disk regardless of size. */
