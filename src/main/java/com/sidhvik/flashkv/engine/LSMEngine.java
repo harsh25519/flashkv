@@ -13,6 +13,7 @@ import com.sidhvik.flashkv.sstable.SSTableWriter;
 import com.sidhvik.flashkv.wal.WriteAheadLog;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
@@ -20,9 +21,13 @@ import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.Deque;
 import java.util.List;
+import java.util.Locale;
+import java.util.function.UnaryOperator;
 
 /**
  * The LSM-tree storage engine that wires every layer together.
@@ -44,8 +49,20 @@ import java.util.List;
  */
 public final class LSMEngine implements KVStore {
 
-    /** Engine settings for {@link LSMEngine#open(Path, Config)}. */
-    public static final class Config {
+    /**
+     * Engine settings for {@link LSMEngine#open(Path, Config)}.
+     * Later changes to a {@code Config} have no effect on an already open store.
+     */
+    public static final class Config implements Cloneable {
+        /** Returns a shallow copy of these settings. */
+        public Config copy() {
+            try {
+                return (Config) super.clone();
+            } catch (CloneNotSupportedException e) {
+                throw new AssertionError(e);
+            }
+        }
+
         /** Memtable size in bytes that triggers a flush (minimum 1). */
         public long memtableFlushBytes = 1L << 20; // 1 MiB
 
@@ -56,12 +73,22 @@ public final class LSMEngine implements KVStore {
          */
         public long walFlushBytes = 0;
 
+        /** Wait for the WAL to sync to disk on every put and delete. */
+        public boolean syncOnWrite = false;
+
         /** Number of SSTables that triggers a full merge (minimum 1, which compacts on every flush). */
         public int compactionThreshold = 4;
 
-        /** Maximum number of entries in the read cache (minimum 1). */
-        public int cacheCapacity = 10_000;
+        /**
+         * Maximum size of the read cache in bytes (minimum 1).
+         * Counts each entry's UTF-8 key bytes, value bytes, and a fixed per-entry
+         * overhead of 150 bytes for the cache node, map entry, and object headers.
+         */
+        public long cacheMaxBytes = 4L << 20; // 4 MiB
     }
+
+    /** Approximate per-entry overhead for the cache node, map entry, and object headers. */
+    private static final int CACHE_ENTRY_OVERHEAD_BYTES = 150;
 
     private static final String SSTABLE_PREFIX = "sstable-";
     private static final String SSTABLE_SUFFIX = ".db";
@@ -75,8 +102,11 @@ public final class LSMEngine implements KVStore {
     private final LRUCache<String, byte[]> cache;
     /** Newest table first — read order and shadowing order. */
     private final List<SSTableReader> sstables = new ArrayList<>();
+    /** Merged table files that still have to be deleted, oldest first. */
+    private final Deque<Path> pendingDeletes = new ArrayDeque<>();
     private SkipListMemtable memtable = new SkipListMemtable();
     private WriteAheadLog wal;
+    private Path damagedLog;
     private FileChannel lockChannel;
     private FileLock dirLock;
     private long nextSequence = 1;
@@ -85,7 +115,7 @@ public final class LSMEngine implements KVStore {
     private LSMEngine(Path dir, Config config) {
         this.dir = dir;
         this.config = config;
-        this.cache = new LRUCache<>(config.cacheCapacity);
+        this.cache = new LRUCache<>(config.cacheMaxBytes, LSMEngine::entryBytes);
     }
 
     public static LSMEngine open(Path dir) throws IOException {
@@ -102,9 +132,10 @@ public final class LSMEngine implements KVStore {
         if (config == null) {
             throw new IllegalArgumentException("config is null");
         }
+        config = config.copy();
         requirePositive("memtableFlushBytes", config.memtableFlushBytes);
         requirePositive("compactionThreshold", config.compactionThreshold);
-        requirePositive("cacheCapacity", config.cacheCapacity);
+        requirePositive("cacheMaxBytes", config.cacheMaxBytes);
 
         if (config.walFlushBytes < 0) {
             throw new IllegalArgumentException("walFlushBytes must be at least 0: " + config.walFlushBytes);
@@ -121,6 +152,11 @@ public final class LSMEngine implements KVStore {
             throw e;
         }
         return engine;
+    }
+
+    /** Returns the original log copied during this open, or null if no repair was needed. */
+    public Path damagedLog() {
+        return damagedLog;
     }
 
     private static void requirePositive(String setting, long value) {
@@ -186,23 +222,45 @@ public final class LSMEngine implements KVStore {
     }
 
     @Override
+    public synchronized byte[] update(String key, UnaryOperator<byte[]> change) throws IOException {
+        requireOpen();
+        requireValidKey(key, "key");
+        if (change == null) {
+            throw new IllegalArgumentException("change must be non-null");
+        }
+        byte[] updated = change.apply(get(key));
+        if (updated == null) {
+            delete(key);
+            return null;
+        }
+        put(key, updated);
+        return copyValue(updated);
+    }
+
+    @Override
     public synchronized List<Entry> scan(String from, String to) throws IOException {
         requireOpen();
         requireValidKey(from, "from");
         requireValidKey(to, "to");
         List<MergedIterator.Source> sources = new ArrayList<>();
-        sources.add(new MergedIterator.Source(
-                memtable.rangeIterator(from, to), Long.MAX_VALUE));
-        for (SSTableReader table : sstables) {
-            sources.add(new MergedIterator.Source(
-                    table.rangeIterator(from, to), table.sequence()));
-        }
         List<Entry> results = new ArrayList<>();
-        try (MergedIterator merged = new MergedIterator(sources, true)) {
+        // Opening an iterator or the merge can fail after other tables are already open.
+        try {
+            sources.add(new MergedIterator.Source(
+                    memtable.rangeIterator(from, to), Long.MAX_VALUE));
+            for (SSTableReader table : sstables) {
+                sources.add(new MergedIterator.Source(
+                        table.rangeIterator(from, to), table.sequence()));
+            }
+            MergedIterator merged = new MergedIterator(sources, true);
             while (merged.hasNext()) {
                 Entry entry = merged.next();
                 results.add(copyEntry(entry));
             }
+        } catch (UncheckedIOException e) {
+            throw e.getCause();
+        } finally {
+            MergedIterator.closeSources(sources);
         }
         return results;
     }
@@ -249,11 +307,22 @@ public final class LSMEngine implements KVStore {
         flushMemtable();
     }
 
-    /** Force a full compaction regardless of table count. */
+    /**
+     * Force a full compaction regardless of table count. The memtable is flushed to an
+     * SSTable first, so unflushed deletes and overwrites are compacted too.
+     *
+     * @throws IOException also when an old table file still cannot be deleted, because
+     *         its old values are then still on disk
+     */
     public synchronized void compact() throws IOException {
         requireOpen();
+        flushMemtable();
         if (needsCompaction()) {
             compactAll(Integer.MAX_VALUE);
+        }
+        IOException stillThere = deletePending(Integer.MAX_VALUE);
+        if (stillThere != null) {
+            throw stillThere;
         }
     }
 
@@ -267,7 +336,7 @@ public final class LSMEngine implements KVStore {
         return "memtable: " + memtable.count() + " entries / " + memtable.sizeBytes() + " bytes"
                 + " | sstables: " + sstables.size() + " (" + sstableEntries + " entries) / " + sstableBytes + " bytes"
                 + " | wal: " + wal.sizeBytes() + " bytes"
-                + " | cache: " + cache.size() + " entries";
+                + " | cache: " + cache.size() + " entries / " + cache.weight() + " bytes";
     }
 
     @Override
@@ -285,6 +354,8 @@ public final class LSMEngine implements KVStore {
         } catch (Throwable e) {
             failure = e;
         }
+        // A file that is still in use does not make close fail.
+        deletePending(Integer.MAX_VALUE);
 
         failure = closeResource(wal, failure);
         for (SSTableReader table : sstables) {
@@ -330,6 +401,7 @@ public final class LSMEngine implements KVStore {
      */
     public synchronized void compactAndCrash(int deletesBeforeCrash) throws IOException {
         requireOpen();
+        flushMemtable();
         if (needsCompaction()) {
             compactAll(deletesBeforeCrash);
         }
@@ -400,11 +472,12 @@ public final class LSMEngine implements KVStore {
         for (Path file : files) {
             String name = file.getFileName().toString();
             String digits = name.substring(SSTABLE_PREFIX.length(), name.length() - SSTABLE_SUFFIX.length());
-            // The engine writes a number here, in the digits of the computer's language,
-            // so a name such as sstable-copy.db cannot be one of its tables. Leave it
+            // A name such as sstable-copy.db cannot be one of its tables. Leave it
             // alone rather than refuse to open.
             long sequence;
             try {
+                // Long.parseLong also reads the digits of other scripts, such as Devanagari,
+                // from tables written by older versions that used the computer's language.
                 sequence = Long.parseLong(digits);
             } catch (NumberFormatException notATable) {
                 continue;
@@ -435,8 +508,8 @@ public final class LSMEngine implements KVStore {
 
     private void recoverFromWal() throws IOException {
         Path walPath = dir.resolve(WAL_FILE);
-        WriteAheadLog.recover(walPath, (key, value) -> memtable.put(key, value));
-        wal = new WriteAheadLog(walPath);
+        damagedLog = WriteAheadLog.recoverWithBackup(walPath, (key, value) -> memtable.put(key, value));
+        wal = new WriteAheadLog(walPath, config.syncOnWrite);
     }
 
     private boolean walFlushThresholdReached() {
@@ -454,12 +527,16 @@ public final class LSMEngine implements KVStore {
 
     private void flushMemtable() throws IOException {
         if (memtable.isEmpty()) {
+            // All accepted writes are already in SSTables. Discard only a failed WAL.
+            if (wal.needsRotation()) {
+                wal.rotate();
+            }
             return;
         }
         long sequence = nextSequence++;
         Path file = sstablePath(sequence);
         SSTableWriter.write(file, memtable.iterator(), memtable.count());
-        sstables.add(0, SSTableReader.open(file, sequence));
+        sstables.add(0, openNewTable(file, sequence));
         memtable = new SkipListMemtable();
         // The flushed SSTable is fsynced, so the WAL covering it can go.
         wal.rotate();
@@ -477,14 +554,18 @@ public final class LSMEngine implements KVStore {
      * part-way through leaves only the newest of them: a table that still holds an old
      * value always comes with every newer table, including the one whose tombstone hides
      * that value. {@code maxDeletes} below the number of files stops the cleanup there,
-     * for {@link #compactAndCrash(int)}.
+     * for {@link #compactAndCrash(int)}. Nothing is merged while an earlier old file is
+     * left, because the merge could drop a tombstone that still hides a value in that file.
      */
     private void compactAll(int maxDeletes) throws IOException {
+        if (deletePending(Integer.MAX_VALUE) != null) {
+            return;
+        }
         long sequence = nextSequence++;
         Path outputFile = sstablePath(sequence);
         Compactor.compact(sstables, outputFile);
 
-        SSTableReader compacted = SSTableReader.open(outputFile, sequence);
+        SSTableReader compacted = openNewTable(outputFile, sequence);
         List<SSTableReader> old = new ArrayList<>(sstables);
         old.sort(Comparator.comparingLong(SSTableReader::sequence));
         sstables.clear();
@@ -494,17 +575,33 @@ public final class LSMEngine implements KVStore {
             // Every key was deleted: an empty table would only cost a file and a lookup.
             old.add(compacted);
         }
+        // Listed before closing, so that a failed close cannot make the store forget a file.
+        for (SSTableReader table : old) {
+            pendingDeletes.addLast(table.path());
+        }
         // Close before delete — Windows refuses to delete open files.
         for (SSTableReader table : old) {
             table.close();
         }
-        int deleted = 0;
-        for (SSTableReader table : old) {
-            if (deleted++ == maxDeletes) {
-                return;
+        deletePending(maxDeletes);
+    }
+
+    /**
+     * Deletes up to {@code maxDeletes} listed files, oldest first, and stops at the first
+     * one that cannot be deleted.
+     *
+     * @return why that file could not be deleted, or null
+     */
+    private IOException deletePending(int maxDeletes) {
+        for (int i = 0; i < maxDeletes && !pendingDeletes.isEmpty(); i++) {
+            try {
+                Files.deleteIfExists(pendingDeletes.peekFirst());
+            } catch (IOException e) {
+                return e;
             }
-            Files.deleteIfExists(table.path());
+            pendingDeletes.removeFirst();
         }
+        return null;
     }
 
     /**
@@ -518,12 +615,57 @@ public final class LSMEngine implements KVStore {
                     return true;
                 }
             }
+        } catch (UncheckedIOException e) {
+            throw e.getCause();
         }
         return false;
     }
 
+    /**
+     * Opens a table that was just written by a flush or compaction, deleting it if opening
+     * fails so a forgotten file cannot bring deleted keys back on a later restart. Not used
+     * when opening an existing store, where unreadable files may hold the only copy of data.
+     */
+    public static SSTableReader openNewTable(Path file, long sequence) throws IOException {
+        try {
+            return SSTableReader.open(file, sequence);
+        } catch (Throwable e) {
+            try {
+                Files.deleteIfExists(file);
+            } catch (Throwable suppressed) {
+                if (suppressed != e) {
+                    e.addSuppressed(suppressed);
+                }
+            }
+            throw e;
+        }
+    }
+
     private Path sstablePath(long sequence) {
-        return dir.resolve(String.format("%s%016d%s", SSTABLE_PREFIX, sequence, SSTABLE_SUFFIX));
+        return dir.resolve(String.format(Locale.ROOT, "%s%016d%s", SSTABLE_PREFIX, sequence, SSTABLE_SUFFIX));
+    }
+
+    private static long entryBytes(String key, byte[] value) {
+        return utf8Length(key) + (value == null ? 0L : value.length) + CACHE_ENTRY_OVERHEAD_BYTES;
+    }
+
+    private static long utf8Length(String s) {
+        long bytes = 0;
+        int len = s.length();
+        for (int i = 0; i < len; i++) {
+            char c = s.charAt(i);
+            if (c < 0x80) {
+                bytes += 1;
+            } else if (c < 0x800) {
+                bytes += 2;
+            } else if (Character.isHighSurrogate(c) && i + 1 < len && Character.isLowSurrogate(s.charAt(i + 1))) {
+                bytes += 4;
+                i++;
+            } else {
+                bytes += 3;
+            }
+        }
+        return bytes;
     }
 
     private static byte[] copyValue(byte[] value) {
