@@ -1,6 +1,7 @@
 package com.sidhvik.flashkv.test;
 
 import com.sidhvik.flashkv.core.Entry;
+import com.sidhvik.flashkv.core.WriteBatch;
 import com.sidhvik.flashkv.engine.LSMEngine;
 import com.sidhvik.flashkv.sstable.SSTableWriter;
 
@@ -45,6 +46,15 @@ public final class EngineTest {
         reopenedTableGetReturnsDefensiveCopy();
         reopenedMemtableGetReturnsDefensiveCopy();
         walRecoveryAfterReopen();
+        shouldWriteMultipleOperationsInBatch();
+        shouldHandlePutAndDeleteInBatch();
+        shouldPreserveRepeatedKeyOrder();
+        shouldRecoverBatchAfterReopening();
+        shouldRecoverBatchWithMultilingualKeys();
+        shouldKeepCacheConsistentAfterBatch();
+        shouldNotWriteEmptyBatch();
+        aWriteBatchFlushesAfterAllOperations();
+        anInvalidBatchWritesNoPrefixOperations();
         syncOnWriteSurvivesRotationAndReopen();
         flushRecoversAfterFailedFirstWrite();
         writesSurviveTornWalRecovery();
@@ -584,6 +594,185 @@ public final class EngineTest {
                 assertArrayEquals(liveValue, reopened.get("live-key"),
                         "live key survives the crash");
             }
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void shouldWriteMultipleOperationsInBatch() throws IOException {
+        Path dir = tempDir();
+        try (LSMEngine engine = LSMEngine.open(dir)) {
+            engine.write(new WriteBatch()
+                    .put("record:1", "record".getBytes(StandardCharsets.UTF_8))
+                    .put("index:1", "index".getBytes(StandardCharsets.UTF_8))
+                    .put("metadata:1", "metadata".getBytes(StandardCharsets.UTF_8)));
+
+            assertArrayEquals("record".getBytes(StandardCharsets.UTF_8), engine.get("record:1"), "first batch value is stored");
+            assertArrayEquals("index".getBytes(StandardCharsets.UTF_8), engine.get("index:1"), "second batch value is stored");
+            assertArrayEquals("metadata".getBytes(StandardCharsets.UTF_8), engine.get("metadata:1"), "third batch value is stored");
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void shouldHandlePutAndDeleteInBatch() throws IOException {
+        Path dir = tempDir();
+        try (LSMEngine engine = LSMEngine.open(dir)) {
+            engine.put("replace", "old".getBytes(StandardCharsets.UTF_8));
+            engine.put("remove", "old".getBytes(StandardCharsets.UTF_8));
+
+            engine.write(new WriteBatch()
+                    .put("replace", "new".getBytes(StandardCharsets.UTF_8))
+                    .delete("remove")
+                    .put("create", "value".getBytes(StandardCharsets.UTF_8)));
+
+            assertArrayEquals("new".getBytes(StandardCharsets.UTF_8), engine.get("replace"), "batch put replaces an existing value");
+            assertNull(engine.get("remove"), "batch delete removes an existing value");
+            assertArrayEquals("value".getBytes(StandardCharsets.UTF_8), engine.get("create"), "batch put creates a new key");
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void shouldPreserveRepeatedKeyOrder() throws IOException {
+        Path dir = tempDir();
+        try (LSMEngine engine = LSMEngine.open(dir)) {
+            engine.write(new WriteBatch()
+                    .put("k", "first".getBytes(StandardCharsets.UTF_8))
+                    .delete("k")
+                    .put("k", "last".getBytes(StandardCharsets.UTF_8)));
+
+            assertArrayEquals("last".getBytes(StandardCharsets.UTF_8), engine.get("k"), "the last operation for a repeated key wins");
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void shouldRecoverBatchAfterReopening() throws IOException {
+        Path dir = tempDir();
+        try {
+            LSMEngine.Config config = new LSMEngine.Config();
+            config.memtableFlushBytes = 64L << 20;
+
+            LSMEngine engine = LSMEngine.open(dir, config);
+            engine.put("delete-after-reopen", "old".getBytes(StandardCharsets.UTF_8));
+            engine.write(new WriteBatch()
+                    .put("recovered", "first".getBytes(StandardCharsets.UTF_8))
+                    .put("recovered", "last".getBytes(StandardCharsets.UTF_8))
+                    .delete("delete-after-reopen"));
+            engine.closeAbruptly();
+
+            try (LSMEngine reopened = LSMEngine.open(dir, config)) {
+                assertArrayEquals("last".getBytes(StandardCharsets.UTF_8), reopened.get("recovered"), "last repeated-key operation is restored by WAL replay");
+                assertNull(reopened.get("delete-after-reopen"), "batch delete is restored by WAL replay");
+            }
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void shouldRecoverBatchWithMultilingualKeys() throws IOException {
+        Path dir = tempDir();
+        try {
+            LSMEngine.Config config = new LSMEngine.Config();
+            config.memtableFlushBytes = 64L << 20;
+
+            String arabicKey = "\u0645\u0631\u062d\u0628\u0627";
+            String devanagariKey = "\u0928\u092E\u0938\u094D\u0924\u0947";
+            String japaneseKey = "\u3053\u3093\u306B\u3061\u306F";
+            String deletedArabicKey = "\u0642\u062F\u064A\u0645";
+
+            LSMEngine engine = LSMEngine.open(dir, config);
+            engine.put(deletedArabicKey, "old".getBytes(StandardCharsets.UTF_8));
+            engine.write(new WriteBatch()
+                    .put(arabicKey, "arabic".getBytes(StandardCharsets.UTF_8))
+                    .put(devanagariKey, "devanagari".getBytes(StandardCharsets.UTF_8))
+                    .put(japaneseKey, "japanese".getBytes(StandardCharsets.UTF_8))
+                    .delete(deletedArabicKey));
+            engine.closeAbruptly();
+
+            try (LSMEngine reopened = LSMEngine.open(dir, config)) {
+                assertArrayEquals("arabic".getBytes(StandardCharsets.UTF_8), reopened.get(arabicKey), "Arabic batch key survives WAL recovery");
+                assertArrayEquals("devanagari".getBytes(StandardCharsets.UTF_8), reopened.get(devanagariKey), "Devanagari batch key survives WAL recovery");
+                assertArrayEquals("japanese".getBytes(StandardCharsets.UTF_8), reopened.get(japaneseKey), "Japanese batch key survives WAL recovery");
+                assertNull(reopened.get(deletedArabicKey), "Arabic tombstone survives WAL recovery");
+            }
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void shouldKeepCacheConsistentAfterBatch() throws IOException {
+        Path dir = tempDir();
+        try (LSMEngine engine = LSMEngine.open(dir)) {
+            engine.put("cached-put", "old".getBytes(StandardCharsets.UTF_8));
+            engine.put("cached-delete", "old".getBytes(StandardCharsets.UTF_8));
+            engine.flush();
+            assertArrayEquals("old".getBytes(StandardCharsets.UTF_8), engine.get("cached-put"), "prime put key cache");
+            assertArrayEquals("old".getBytes(StandardCharsets.UTF_8), engine.get("cached-delete"), "prime delete key cache");
+
+            engine.write(new WriteBatch()
+                    .put("cached-put", "new".getBytes(StandardCharsets.UTF_8))
+                    .delete("cached-delete"));
+
+            assertArrayEquals("new".getBytes(StandardCharsets.UTF_8), engine.get("cached-put"), "batch put replaces cached value");
+            assertNull(engine.get("cached-delete"), "batch delete does not return stale cached value");
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void shouldNotWriteEmptyBatch() throws IOException {
+        Path dir = tempDir();
+        try (LSMEngine engine = LSMEngine.open(dir)) {
+            long walSizeBefore = Files.size(dir.resolve("wal.log"));
+            String statsBefore = engine.stats();
+
+            engine.write(new WriteBatch());
+
+            assertEquals(walSizeBefore, Files.size(dir.resolve("wal.log")), "empty batch adds no WAL record");
+            assertEquals(statsBefore, engine.stats(), "empty batch does not change engine state");
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void aWriteBatchFlushesAfterAllOperations() throws IOException {
+        Path dir = tempDir();
+        try {
+            LSMEngine.Config config = new LSMEngine.Config();
+            config.memtableFlushBytes = 500;
+            config.walFlushBytes = 1L << 20;
+
+            LSMEngine engine = LSMEngine.open(dir, config);
+            byte[] large = new byte[1_000];
+            byte[] small = new byte[]{7};
+            engine.write(new WriteBatch().put("large", large).put("small", small));
+
+            assertTrue(engine.stats().contains("memtable: 0 entries"), "memtable flush check happens after both batch operations");
+            assertTrue(engine.stats().contains("sstables: 1 (2 entries)"), "the flush contains both batch operations");
+            engine.closeAbruptly();
+
+            try (LSMEngine reopened = LSMEngine.open(dir, config)) {
+                assertArrayEquals(large, reopened.get("large"), "large value survives the batch flush");
+                assertArrayEquals(small, reopened.get("small"), "small value survives the batch flush");
+            }
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void anInvalidBatchWritesNoPrefixOperations() throws IOException {
+        Path dir = tempDir();
+        try (LSMEngine engine = LSMEngine.open(dir)) {
+            long walSizeBefore = Files.size(dir.resolve("wal.log"));
+            WriteBatch batch = new WriteBatch()
+                    .put("valid-before-invalid", new byte[]{1})
+                    .put("\uD800", new byte[]{2});
+
+            assertRejectsIllegalArg(() -> engine.write(batch), "Unicode", "batch with an invalid key");
+            assertEquals(walSizeBefore, Files.size(dir.resolve("wal.log")), "invalid batch writes no WAL bytes");
+            assertNull(engine.get("valid-before-invalid"), "invalid batch does not apply its earlier valid operation");
         } finally {
             deleteRecursively(dir);
         }

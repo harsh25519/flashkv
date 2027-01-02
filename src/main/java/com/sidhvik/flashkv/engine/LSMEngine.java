@@ -268,7 +268,10 @@ public final class LSMEngine implements KVStore {
     @Override
     public synchronized void write(WriteBatch batch) throws IOException {
         requireOpen();
-        if(batch.isEmpty()){
+        if (batch == null) {
+            throw new IllegalArgumentException("batch must be non-null");
+        }
+        if (batch.isEmpty()) {
             return;
         }
 

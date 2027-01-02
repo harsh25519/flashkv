@@ -77,7 +77,16 @@ public final class WriteAheadLog implements Closeable {
 
     /** Append a batch of mutations. A null value records a tombstone. */
     public void appendBatch(List<Entry> operations) throws IOException {
-
+        if (appendFailed) {
+            throw new IOException("WAL unavailable after a previous write or rotation failure. "
+                    + "Call engine.flush() after resolving the storage error.");
+        }
+        if (operations == null) {
+            throw new IllegalArgumentException("operations must be non-null");
+        }
+        if (operations.isEmpty()) {
+            return;
+        }
         int batchSize = operations.size();
 
         ByteArrayOutputStream payloadBuffer = new ByteArrayOutputStream();

@@ -10,6 +10,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -20,6 +21,11 @@ public final class WALTest {
 
     public static void run() throws IOException {
         appendAndReplay();
+        shouldRecoverCompleteBatch();
+        shouldIgnoreTornBatchCompletely();
+        shouldPreserveRecordsBeforeTornBatch();
+        shouldReplayLegacyWalRecords();
+        shouldReplayNormalWriteAfterBatch();
         tornTailDoesNotAllocatePayload();
         payloadSizeLimit();
         tornTailIsIgnored();
@@ -28,7 +34,128 @@ public final class WALTest {
         rotateStartsFresh();
         sizeIncludesExistingLog();
         failedWriteBlocksFurtherAppends();
+        failedBatchWriteBlocksFurtherAppends();
         syncOnWriteForcesAppends();
+    }
+
+    private static void shouldRecoverCompleteBatch() throws IOException {
+        Path path = Files.createTempFile("flashkv-wal-batch", ".log");
+        try {
+            try (WriteAheadLog wal = new WriteAheadLog(path)) {
+                wal.appendBatch(List.of(
+                        new Entry("first", new byte[]{2}),
+                        new Entry("deleted", null),
+                        new Entry("last", new byte[]{3})));
+            }
+
+            List<String> operations = new ArrayList<>();
+            int recordCount = WriteAheadLog.replay(path, (key, value) ->
+                    operations.add(key + ":" + (value == null ? "delete" : value[0])));
+
+            assertEquals(1, recordCount, "all batch operations are one WAL record");
+            assertEquals(List.of("first:2", "deleted:delete", "last:3"),
+                    operations, "complete batch operations replay in order with tombstone");
+        } finally {
+            Files.deleteIfExists(path);
+        }
+    }
+
+    private static void shouldIgnoreTornBatchCompletely() throws IOException {
+        Path path = Files.createTempFile("flashkv-wal-torn-batch", ".log");
+        try {
+            byte[] completeLog;
+            try (WriteAheadLog wal = new WriteAheadLog(path)) {
+                wal.appendBatch(List.of(
+                        new Entry("first", new byte[]{2}),
+                        new Entry("deleted", null),
+                        new Entry("last", new byte[]{3})));
+                completeLog = Files.readAllBytes(path);
+            }
+
+            assertEveryTruncatedBatchCut(path, completeLog, new byte[0], List.of());
+        } finally {
+            Files.deleteIfExists(path);
+        }
+    }
+
+    private static void shouldPreserveRecordsBeforeTornBatch() throws IOException {
+        Path path = Files.createTempFile("flashkv-wal-prefix-batch", ".log");
+        try {
+            byte[] validPrefix;
+            byte[] completeLog;
+            try (WriteAheadLog wal = new WriteAheadLog(path)) {
+                wal.append("before", new byte[]{1});
+                validPrefix = Files.readAllBytes(path);
+                wal.appendBatch(List.of(
+                        new Entry("first", new byte[]{2}),
+                        new Entry("deleted", null),
+                        new Entry("last", new byte[]{3})));
+                completeLog = Files.readAllBytes(path);
+            }
+
+            assertEveryTruncatedBatchCut(path, completeLog, validPrefix, List.of("before"));
+        } finally {
+            Files.deleteIfExists(path);
+        }
+    }
+
+    private static void assertEveryTruncatedBatchCut(
+            Path path, byte[] completeLog, byte[] validPrefix, List<String> expectedReplay
+    ) throws IOException {
+        for (int cut = validPrefix.length; cut < completeLog.length; cut++) {
+            Files.write(path, Arrays.copyOf(completeLog, cut));
+
+            List<String> replayed = new ArrayList<>();
+            Path backup = WriteAheadLog.recoverWithBackup(path, (key, value) -> replayed.add(key));
+
+            assertEquals(expectedReplay, replayed, "replay at cut " + cut + " contains no operations from the batch");
+            assertArrayEquals(validPrefix, Files.readAllBytes(path), "recovery at cut " + cut + " trims the entire batch record");
+            if (backup != null) {
+                Files.deleteIfExists(backup);
+            }
+        }
+    }
+
+    private static void shouldReplayLegacyWalRecords() throws IOException {
+        Path path = Files.createTempFile("flashkv-wal-legacy", ".log");
+        try {
+            try (WriteAheadLog wal = new WriteAheadLog(path)) {
+                wal.append("legacy-put", new byte[]{1});
+                wal.append("legacy-delete", null);
+            }
+
+            List<String> operations = new ArrayList<>();
+            int recordCount = WriteAheadLog.replay(path, (key, value) ->
+                    operations.add(key + ":" + (value == null ? "delete" : value[0])));
+
+            assertEquals(2, recordCount, "legacy single-operation records remain readable");
+            assertEquals(List.of("legacy-put:1", "legacy-delete:delete"), operations,
+                    "legacy put and tombstone replay correctly");
+        } finally {
+            Files.deleteIfExists(path);
+        }
+    }
+
+    private static void shouldReplayNormalWriteAfterBatch() throws IOException {
+        Path path = Files.createTempFile("flashkv-wal-batch-followed-by-write", ".log");
+        try {
+            try (WriteAheadLog wal = new WriteAheadLog(path)) {
+                wal.appendBatch(List.of(
+                        new Entry("batch-one", new byte[]{1}),
+                        new Entry("batch-two", new byte[]{2})));
+                wal.append("normal-after-batch", new byte[]{3});
+            }
+
+            List<String> operations = new ArrayList<>();
+            int recordCount = WriteAheadLog.replay(path, (key, value) ->
+                    operations.add(key + ":" + value[0]));
+
+            assertEquals(2, recordCount, "one batch and one normal write are separate records");
+            assertEquals(List.of("batch-one:1", "batch-two:2", "normal-after-batch:3"), operations,
+                    "normal WAL append after a batch is replayed in order");
+        } finally {
+            Files.deleteIfExists(path);
+        }
     }
 
     private static void appendAndReplay() throws IOException {
@@ -261,6 +388,45 @@ public final class WALTest {
                 throw new AssertionError("accepted another write after failure");
             } catch (IOException e) {
                 assertTrue(e.getMessage().contains("WAL unavailable"), "blocked before another write");
+            }
+        } finally {
+            try {
+                wal.close();
+            } catch (IOException expected) {
+                // Closing the buffered stream retries the failed flush.
+            }
+        }
+    }
+
+    private static void failedBatchWriteBlocksFurtherAppends() throws IOException {
+        Path full = Path.of("/dev/full");
+        if (!System.getProperty("os.name").equals("Linux") || !Files.isWritable(full)) {
+            return;
+        }
+
+        WriteAheadLog wal = new WriteAheadLog(full);
+        try {
+            try {
+                wal.appendBatch(List.of(new Entry("first", new byte[]{1})));
+                throw new AssertionError("batch write to full device succeeded");
+            } catch (IOException expected) {
+                // A failed batch append may have left an incomplete WAL record.
+            }
+
+            try {
+                wal.appendBatch(List.of(new Entry("later-batch", new byte[]{2})));
+                throw new AssertionError("accepted another batch after failure");
+            } catch (IOException e) {
+                assertTrue(e.getMessage().contains("WAL unavailable"),
+                        "another batch is blocked after failed batch append");
+            }
+
+            try {
+                wal.append("later-write", new byte[]{3});
+                throw new AssertionError("accepted a normal write after failed batch append");
+            } catch (IOException e) {
+                assertTrue(e.getMessage().contains("WAL unavailable"),
+                        "normal write is blocked after failed batch append");
             }
         } finally {
             try {
